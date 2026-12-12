@@ -1,9 +1,17 @@
 FROM node:26-trixie-slim
 
-# Tools for Claude.
+# Tools that Claude has access to.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         git ripgrep jq curl ca-certificates less procps unzip python3 python3-venv \
+        build-essential cmake ninja-build pkg-config ccache patch \
+        bison flex unzip zip \
+        openjdk-21-jdk-headless maven \
+        clang-format-18 \
     && rm -rf /var/lib/apt/lists/*
+
+ENV PATH=$PATH:/home/node/.claude/tools/bin \
+    CCACHE_DIR=/home/node/.claude/ccache \
+    MAVEN_ARGS=-Dmaven.repo.local=/home/node/.claude/m2
 
 RUN npm install -g --allow-scripts=@anthropic-ai/claude-code @anthropic-ai/claude-code \
     && claude --version
