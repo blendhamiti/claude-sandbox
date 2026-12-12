@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+set -eo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: claude-sandbox [options] [--] [claude arguments]
+
+Run Claude Code in a Docker container that can only access the current folder.
+
+Options:
+  --ro PATH    Also mount PATH read-only
+  --rw PATH    Also mount PATH read-write
+  --shell      Open bash in the container instead of Claude
+  -h, --help   Show this help
+  --           Pass everything after this to Claude
+
+Other paths mounted in the container:
+  ~/.claude-sandbox/shared/   Shared files between projects, read-only.
+  ~/.claude-sandbox/state/    Project-specific files, read-write.
+  /tmp                        Read-write.
+
+Environment:
+  CLAUDE_SANDBOX_IMAGE      Docker image to run (default: claude-sandbox)
+  CLAUDE_SANDBOX_HOME       Path to store state (default: ~/.claude-sandbox)
+
+EOF
+}
+
+die() { echo "claude-sandbox: $*" >&2; exit 1; }
+
+abspath() {
+  if [ -d "$1" ]; then
+    (cd -P -- "$1" && pwd -P)
+  elif [ -e "$1" ]; then
+    printf '%s/%s\n' "$(cd -P -- "$(dirname -- "$1")" && pwd -P)" "$(basename -- "$1")"
+  else
+    return 1
+  fi
+}
+
+# True if path $1 is $2 or inside it.
+inside() { case "$1/" in "$2"/*) return 0 ;; esac; return 1; }
+
+extra=()
+entry=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    --ro|--rw)
+      [ $# -ge 2 ] || die "$1 needs a path"
+      extra+=("$1" "$2")
+      shift 2 ;;
+    --shell) entry=(--entrypoint bash); shift ;;
+    --) shift; break ;;
+    *) break ;;
+  esac
+done
+
+IMAGE="${CLAUDE_SANDBOX_IMAGE:-claude-sandbox}"
+ROOT_RAW="${CLAUDE_SANDBOX_HOME:-$HOME/.claude-sandbox}"
+PROJECT="$(pwd -P)"
+TMP_HOST="$(cd -P /tmp && pwd -P)"
+
+case "$PROJECT" in
+  / | /Users | /Volumes | /System | /Library | /Applications | /private | /private/var \
+  | /home | /root | /etc | /usr | /var | /opt | /tmp | "$TMP_HOST" | "$HOME")
+    die "refusing to mount $PROJECT; cd into a project directory first" ;;
+  *:*) die "docker can't mount a path containing ':' ($PROJECT)" ;;
+esac
+
+mkdir -p "$ROOT_RAW/shared" "$ROOT_RAW/state"
+ROOT="$(abspath "$ROOT_RAW")"
+SHARED="$ROOT/shared"
+
+if inside "$PROJECT" "$ROOT" || inside "$ROOT" "$PROJECT"; then
+  die "refusing to run in $PROJECT: it would expose the sandbox state in $ROOT"
+fi
+
+# Create and mount folder to store claude state of this project, by hashing project path.
+if command -v shasum >/dev/null 2>&1; then
+  hash="$(printf '%s' "$PROJECT" | shasum -a 256)"
+else
+  hash="$(printf '%s' "$PROJECT" | sha256sum)"
+fi
+STATE="$ROOT/state/$(printf '%s' "$PROJECT" | tr -c 'A-Za-z0-9._-' '-')-${hash:0:12}"
+mkdir -p "$STATE"
+mounts=(-v "$STATE:/home/node/.claude")
+
+# Mount shared config files.
+for f in settings.json CLAUDE.md skills agents commands; do
+  if [ -e "$SHARED/$f" ]; then
+    mounts+=(-v "$SHARED/$f:/home/node/.claude/$f:ro")
+  elif [ -f "$STATE/$f" ] && [ ! -s "$STATE/$f" ]; then
+    rm -f "$STATE/$f"
+  elif [ -d "$STATE/$f" ]; then
+    rmdir "$STATE/$f" 2>/dev/null || true
+  fi
+done
+
+# Mount current folder.
+mounts+=(-v "$PROJECT:$PROJECT")
+
+# Mount /tmp.
+mounts+=(-v "$TMP_HOST:/tmp")
+if [ "$TMP_HOST" != /tmp ]; then mounts+=(-v "$TMP_HOST:$TMP_HOST"); fi
+
+# Exclude git paths for hooks and config files.
+protect_git() {
+  if [ -d "$PROJECT/.git/hooks" ];  then mounts+=(-v "$PROJECT/.git/hooks:$1/.git/hooks:ro"); fi
+  if [ -f "$PROJECT/.git/config" ]; then mounts+=(-v "$PROJECT/.git/config:$1/.git/config:ro"); fi
+}
+protect_git "$PROJECT"
+if [ "$TMP_HOST" != /tmp ]; then
+  case "$PROJECT" in "$TMP_HOST"/*) protect_git "/tmp/${PROJECT#"$TMP_HOST"/}" ;; esac
+fi
+
+# Extra --ro / --rw mounts, with the same safety checks.
+i=0
+while [ "$i" -lt "${#extra[@]}" ]; do
+  mode="${extra[$i]}"
+  path="${extra[$((i + 1))]}"
+  p="$(abspath "$path")" || die "no such file or folder: $path"
+  case "$p" in *:*) die "docker can't mount a path containing ':' ($p)" ;; esac
+  if [ "$p" = / ] || [ "$p" = "$HOME" ] || inside "$p" "$ROOT" || inside "$ROOT" "$p"; then
+    die "refusing to mount $p"
+  fi
+  if [ "$mode" = --ro ]; then mounts+=(-v "$p:$p:ro"); else mounts+=(-v "$p:$p"); fi
+  i=$((i + 2))
+done
+
+# Auth token from env or Keychain.
+if [ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] && command -v security >/dev/null 2>&1; then
+  if tok="$(security find-generic-password -s claude-sandbox -w 2>/dev/null)"; then
+    export CLAUDE_CODE_OAUTH_TOKEN="$tok"
+  fi
+fi
+auth=()
+if [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then auth+=(-e CLAUDE_CODE_OAUTH_TOKEN); fi
+
+exec docker run --rm -it \
+  --cap-drop=ALL --security-opt=no-new-privileges \
+  --hostname claude-sandbox \
+  -e TERM="${TERM:-xterm-256color}" \
+  "${auth[@]}" \
+  "${mounts[@]}" \
+  -w "$PROJECT" \
+  "${entry[@]}" \
+  "$IMAGE" "$@"
